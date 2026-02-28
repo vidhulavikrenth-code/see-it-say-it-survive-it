@@ -1,0 +1,1396 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>see it. say it. survive it.</title>
+  <style>
+    html, body { margin:0; height:100%; background:#0b0f18; }
+    canvas { display:block; width:100vw; height:100vh; }
+    * { user-select:none; -webkit-user-select:none; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+/* ============================================================
+   see it. say it. survive it. — tube runner (NO IMAGES)
+   Subway-surfers inspired:
+   - 3 lanes, perspective "track"
+   - Small player (not huge)
+   - 100 coins per line to advance
+   - Health bar drains faster each line (virus stronger)
+   - Trump line shakes (still fair)
+   - Intro cinematic: space -> Earth -> underground -> symbiote latch
+   - Level popup: "next line: ..."
+   - Final drug pickup & win
+   Controls:
+     ←/→ or A/D = change lane
+     Space/↑/Click/Tap = jump (optional)
+     R = restart
+   ============================================================ */
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+let W=0, H=0, dpr=1;
+function resize(){
+  dpr = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = Math.floor(W*dpr);
+  canvas.height = Math.floor(H*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0); // draw in CSS px
+}
+addEventListener("resize", resize);
+resize();
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+function rr(x,y,w,h,r){
+  r=Math.min(r,w/2,h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+function pseudo(n){
+  const x=Math.sin(n*999.9)*10000;
+  return x - Math.floor(x);
+}
+
+/* ============================================================
+   SCENES
+   ============================================================ */
+const Scene = {
+  INTRO:"intro",
+  PLAY:"play",
+  TRANSITION:"transition",
+  OUTRO:"outro",
+  LOSE:"lose"
+};
+let scene = Scene.INTRO;
+
+/* ============================================================
+   LINES / LEVEL STYLES (distinct)
+   ============================================================ */
+const LINES = [
+  {
+    key:"square", name:"square line",
+    accent:"#f2d36b",
+    bgA:"#fff6e9", bgB:"#f1fbff",
+    tileA:"rgba(245,214,120,0.22)", tileB:"rgba(180,220,230,0.16)",
+    prop:"posters",
+    shake:0,
+    drain:0.010,     // health drain/sec
+    coinHeight:0.00, // easiest
+    spawnRate:0.65,  // seconds between patterns
+  },
+  {
+    key:"hair", name:"hair line",
+    accent:"#7db7ff",
+    bgA:"#f2f6ff", bgB:"#fff2f0",
+    tileA:"rgba(140,185,255,0.18)", tileB:"rgba(255,200,210,0.14)",
+    prop:"pipes",
+    shake:0,
+    drain:0.016,
+    coinHeight:0.10,
+    spawnRate:0.58,
+  },
+  {
+    key:"trump", name:"trump line",
+    accent:"#ff6b7a",
+    bgA:"#fff2f5", bgB:"#f2f8ff",
+    tileA:"rgba(255,120,140,0.16)", tileB:"rgba(120,170,255,0.14)",
+    prop:"cracks",
+    shake:6,         // screen shake
+    drain:0.024,
+    coinHeight:0.14,
+    spawnRate:0.54,
+  }
+];
+
+/* ============================================================
+   GAME STATE
+   ============================================================ */
+const GAME = {
+  last: performance.now(),
+  started: false,
+
+  lineIndex: 0,
+
+  speed: 520,      // subway-surfers-ish
+  minSpeed: 480,
+  maxSpeed: 680,
+
+  coins: 0,
+  coinsThisLine: 0,
+  coinsNeeded: 100,
+
+  health: 1.0,     // 1 healthy -> 0 dead
+  iFlash: 0,       // tiny red flash on low health
+
+  spawnTimer: 0,
+  popupT: 0,       // for transition bubble
+  popupText: "",
+
+  drugSpawned: false,
+};
+
+/* ============================================================
+   PLAYER (SMALL)
+   ============================================================ */
+const player = {
+  laneTarget: 1,   // 0,1,2
+  lane: 1,
+  laneVel: 0,
+  y: 0,
+  vy: 0,
+  onGround: true,
+  jumpQueued: false,
+
+  // visual smallness:
+  size: 1,         // computed from screen
+  infectedSpots: 10
+};
+
+/* ============================================================
+   WORLD OBJECTS
+   - coins and drug use Z depth for perspective
+   ============================================================ */
+let coins = []; // {lane, z, yLift, kind:"coin"|"drug"}
+let idCounter = 0;
+
+/* Perspective helpers */
+function trackBottomY(){ return H*0.90; }
+function trackHorizonY(){ return H*0.38; }
+function laneXAtZ(lane, z){
+  const cx = W*0.52;
+  const bottomSpread = Math.min(W*0.42, 520);
+  const topSpread = bottomSpread * 0.24;
+  const spread = lerp(bottomSpread, topSpread, z);
+  const laneOffset = (lane-1) * (spread/2.2);
+  return cx + laneOffset;
+}
+function yAtZ(z){
+  // far (z=1) near horizon, near (z=0) bottom
+  return lerp(trackBottomY(), trackHorizonY(), z);
+}
+function scaleAtZ(z){
+  // far small
+  return lerp(1.0, 0.18, z);
+}
+
+/* ============================================================
+   INPUT
+   ============================================================ */
+function anyStartAction(){
+  if(scene === Scene.INTRO){
+    // only allow starting after intro says "play to save!!"
+    // but we also allow skip once latch happened:
+    if(INTRO.phase >= 4){
+      scene = Scene.PLAY;
+      GAME.started = false; // line popup will appear first
+      beginLinePopup(`entering ${LINES[GAME.lineIndex].name}`);
+    }
+    return;
+  }
+  if(scene === Scene.TRANSITION){
+    // ignore; auto-advances
+    return;
+  }
+  if(scene === Scene.OUTRO || scene === Scene.LOSE){
+    return;
+  }
+  if(scene === Scene.PLAY){
+    if(!GAME.started){
+      GAME.started = true;
+      return;
+    }
+  }
+}
+
+function moveLeft(){
+  anyStartAction();
+  if(scene !== Scene.PLAY) return;
+  if(!GAME.started) return;
+  player.laneTarget = clamp(player.laneTarget - 1, 0, 2);
+}
+function moveRight(){
+  anyStartAction();
+  if(scene !== Scene.PLAY) return;
+  if(!GAME.started) return;
+  player.laneTarget = clamp(player.laneTarget + 1, 0, 2);
+}
+function jump(){
+  anyStartAction();
+  if(scene !== Scene.PLAY) return;
+  if(!GAME.started) return;
+  player.jumpQueued = true;
+}
+
+addEventListener("keydown", (e)=>{
+  const k = e.key.toLowerCase();
+  if(e.code === "ArrowLeft" || k === "a") moveLeft();
+  if(e.code === "ArrowRight" || k === "d") moveRight();
+  if(e.code === "Space" || e.code === "ArrowUp") jump();
+  if(k === "r") resetAll();
+});
+addEventListener("mousedown", ()=>jump());
+addEventListener("touchstart", (e)=>{ e.preventDefault(); jump(); }, {passive:false});
+
+/* ============================================================
+   INTRO CINEMATIC
+   ============================================================ */
+const INTRO = {
+  t: 0,
+  phase: 0, // 0 space, 1 enter atmosphere, 2 earth zoom, 3 underground, 4 latch + title
+  stars: [],
+  asteroid: {x:0, y:0, vx:0, vy:0, rot:0},
+  symbiote: {x:0, y:0, targetX:0, targetY:0, latch:0},
+  flash: 0
+};
+
+function initStars(){
+  INTRO.stars = [];
+  const n = 120;
+  for(let i=0;i<n;i++){
+    INTRO.stars.push({
+      x: Math.random()*W,
+      y: Math.random()*H,
+      s: Math.random()*2.2 + 0.4,
+      a: Math.random()*0.6 + 0.2
+    });
+  }
+}
+
+function resetAll(){
+  scene = Scene.INTRO;
+
+  GAME.last = performance.now();
+  GAME.started = false;
+  GAME.lineIndex = 0;
+
+  GAME.speed = GAME.minSpeed;
+  GAME.coins = 0;
+  GAME.coinsThisLine = 0;
+  GAME.health = 1.0;
+  GAME.spawnTimer = 0.8;
+  GAME.popupT = 0;
+  GAME.popupText = "";
+  GAME.drugSpawned = false;
+
+  coins = [];
+  idCounter = 0;
+
+  player.laneTarget = 1;
+  player.lane = 1;
+  player.laneVel = 0;
+  player.y = trackBottomY();
+  player.vy = 0;
+  player.onGround = true;
+  player.jumpQueued = false;
+  player.infectedSpots = 10;
+
+  INTRO.t = 0;
+  INTRO.phase = 0;
+  INTRO.flash = 0;
+  initStars();
+
+  INTRO.asteroid.x = W*0.25;
+  INTRO.asteroid.y = -80;
+  INTRO.asteroid.vx = 70;
+  INTRO.asteroid.vy = 260;
+  INTRO.asteroid.rot = 0;
+
+  INTRO.symbiote.x = W*0.65;
+  INTRO.symbiote.y = H*0.48;
+  INTRO.symbiote.targetX = W*0.52;
+  INTRO.symbiote.targetY = trackBottomY()-60;
+  INTRO.symbiote.latch = 0;
+
+  // sizes (small player)
+  updateSizes();
+}
+
+function updateSizes(){
+  // player tiny vs screen
+  player.size = clamp(Math.min(W,H)/1100, 0.55, 0.95);
+}
+addEventListener("resize", updateSizes);
+updateSizes();
+initStars();
+
+/* ============================================================
+   LEVEL POPUP / TRANSITION
+   ============================================================ */
+function beginLinePopup(text){
+  GAME.popupText = text;
+  GAME.popupT = 0; // 0..1 fade in/out
+  scene = Scene.TRANSITION;
+}
+
+function doTransition(dt){
+  GAME.popupT += dt;
+  // show bubble for ~1.4s, then return to play
+  if(GAME.popupT > 1.4){
+    scene = Scene.PLAY;
+    // pause movement until player presses a key/click again
+    GAME.started = false;
+  }
+}
+
+/* ============================================================
+   COIN SPAWNS (EASY, then slightly harder, but always fair)
+   ============================================================ */
+function spawnPattern(){
+  const line = LINES[GAME.lineIndex];
+
+  // Very readable patterns:
+  // - triple (all lanes)
+  // - trail (same lane)
+  // - gentle zigzag (two lane alternating)
+  const r = Math.random();
+  const z0 = 1.0;
+
+  const liftBase = line.coinHeight;
+
+  if(r < 0.55){
+    // triple across lanes (easiest)
+    coins.push({id:idCounter++, kind:"coin", lane:0, z:z0, yLift: liftBase});
+    coins.push({id:idCounter++, kind:"coin", lane:1, z:z0, yLift: liftBase});
+    coins.push({id:idCounter++, kind:"coin", lane:2, z:z0, yLift: liftBase});
+  } else if(r < 0.82){
+    // trail in one lane (easy)
+    const lane = Math.floor(Math.random()*3);
+    for(let i=0;i<5;i++){
+      coins.push({id:idCounter++, kind:"coin", lane, z:z0 + i*0.09, yLift: liftBase + (i===2?0.03:0)});
+    }
+  } else {
+    // gentle zigzag (still fair)
+    const pair = [[0,1],[1,2],[0,2]][Math.floor(Math.random()*3)];
+    for(let i=0;i<6;i++){
+      const lane = pair[i%2];
+      coins.push({id:idCounter++, kind:"coin", lane, z:z0 + i*0.085, yLift: liftBase + (i%3===1?0.04:0)});
+    }
+  }
+}
+
+/* ============================================================
+   UPDATE PLAY
+   ============================================================ */
+function updatePlay(dt){
+  const line = LINES[GAME.lineIndex];
+
+  // ramp speed slowly, keep controllable
+  GAME.speed = clamp(GAME.speed + dt*10, GAME.minSpeed, GAME.maxSpeed);
+
+  // health drains; stronger each level
+  if(GAME.started){
+    GAME.health -= line.drain * dt;
+  }
+  // slight recovery from coins to keep it kid-friendly
+  // (so collecting helps survival)
+  // clamped later
+
+  // death
+  if(GAME.health <= 0){
+    GAME.health = 0;
+    scene = Scene.LOSE;
+    return;
+  }
+
+  // smooth lane movement (snappy but comfy)
+  const target = player.laneTarget;
+  player.lane += (target - player.lane) * (1 - Math.pow(0.0005, dt));
+
+  // jump physics (optional)
+  const ground = trackBottomY();
+  if(player.jumpQueued && player.onGround){
+    player.vy = -720;
+    player.onGround = false;
+  }
+  player.jumpQueued = false;
+
+  player.vy += 1900 * dt;
+  player.y += player.vy * dt;
+
+  if(player.y >= ground){
+    player.y = ground;
+    player.vy = 0;
+    player.onGround = true;
+  }
+
+  // spawn coins
+  GAME.spawnTimer -= dt;
+  if(GAME.spawnTimer <= 0){
+    spawnPattern();
+    GAME.spawnTimer = line.spawnRate + Math.random()*0.18;
+  }
+
+  // move coins forward (z decreases towards 0)
+  const zSpeed = GAME.speed / 1150;
+  for(const c of coins){
+    c.z -= zSpeed * dt;
+  }
+
+  // collect coins when near
+  const pLane = Math.round(player.lane);
+  const pY = player.y;
+
+  for(const c of coins){
+    if(c._dead) continue;
+    if(c.z < 0.12 && c.z > -0.05 && c.lane === pLane){
+      // vertical tolerance: coins can be slightly lifted
+      const coinY = yAtZ(0) - (c.yLift * H*0.30);
+      const dy = Math.abs(pY - coinY);
+      if(dy < H*0.12){
+        c._dead = true;
+
+        if(c.kind === "coin"){
+          GAME.coins++;
+          GAME.coinsThisLine++;
+          GAME.health = clamp(GAME.health + 0.010, 0, 1); // collecting helps
+        } else if(c.kind === "drug"){
+          // win
+          scene = Scene.OUTRO;
+          OUTRO.t = 0;
+          return;
+        }
+      }
+    }
+  }
+
+  // cleanup
+  coins = coins.filter(c => !c._dead && c.z > -0.28);
+
+  // level progression
+  if(!GAME.drugSpawned){
+    if(GAME.coinsThisLine >= GAME.coinsNeeded){
+      if(GAME.lineIndex < LINES.length - 1){
+        // next line
+        GAME.lineIndex++;
+        GAME.coinsThisLine = 0;
+        coins = [];
+        GAME.spawnTimer = 1.0;
+
+        beginLinePopup(`next line: ${LINES[GAME.lineIndex].name}`);
+      } else {
+        // final line complete -> spawn drug pickup sequence
+        GAME.drugSpawned = true;
+        beginLinePopup("drug nearby… keep going!");
+      }
+    }
+  } else {
+    // spawn drug once after a short delay
+    if(coins.length === 0){
+      // place drug in middle lane, easy to grab
+      coins.push({id:idCounter++, kind:"drug", lane:1, z:1.0, yLift:0.08});
+    }
+  }
+}
+
+/* ============================================================
+   OUTRO / LOSE STATES
+   ============================================================ */
+const OUTRO = { t:0 };
+function updateOutro(dt){
+  OUTRO.t += dt;
+  // fade infection spots away
+  const fade = clamp(OUTRO.t/2.0, 0, 1);
+  player.infectedSpots = Math.round(lerp(10, 0, fade));
+}
+function updateLose(dt){
+  // nothing; waiting for restart
+}
+
+/* ============================================================
+   BACKGROUND: Subway-surfers style "tube track" (distinct per line)
+   ============================================================ */
+function drawEnvironment(line, t){
+  // optional shake (trump)
+  const shake = (line.shake && scene===Scene.PLAY && GAME.started) ? line.shake : 0;
+  const sx = shake ? (Math.random()*2-1)*shake : 0;
+  const sy = shake ? (Math.random()*2-1)*shake : 0;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // soft pastel gradient
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, line.bgA);
+  g.addColorStop(1, line.bgB);
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // tube walls (rounded)
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = "rgba(40,35,46,0.06)";
+  rr(W*0.06, H*0.12, W*0.88, H*0.78, 36);
+  ctx.fill();
+
+  // overhead strip lights
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "rgba(255,255,255,0.55)";
+  rr(W*0.18, H*0.06, W*0.64, H*0.09, 26);
+  ctx.fill();
+
+  // sign bar
+  drawLineSign(line);
+
+  // track (3 lanes trapezoid)
+  drawTrack(line, t);
+
+  // line-specific props
+  if(line.prop === "posters") drawPosters(line);
+  if(line.prop === "pipes")   drawPipes(line, t);
+  if(line.prop === "cracks")  drawCracks(line, t);
+
+  ctx.restore();
+}
+
+function drawLineSign(line){
+  const w = W*0.32, h = H*0.065;
+  const x = W*0.34, y = H*0.08;
+
+  ctx.save();
+  ctx.shadowColor = "rgba(40,35,46,0.14)";
+  ctx.shadowBlur = 18;
+  ctx.shadowOffsetY = 6;
+
+  rr(x,y,w,h,18);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.fill();
+
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = line.accent;
+  rr(x,y,w,h,18);
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(24,22,28,0.80)";
+  ctx.font = `900 ${Math.floor(H*0.038)}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(line.name, x+w/2, y+h/2+1);
+
+  ctx.restore();
+}
+
+function drawTrack(line, t){
+  const bottomY = trackBottomY();
+  const topY = trackHorizonY();
+
+  // trapezoid edges
+  const cx = W*0.52;
+  const bottomW = Math.min(W*0.70, 860);
+  const topW = bottomW*0.22;
+
+  const leftB = cx - bottomW/2, rightB = cx + bottomW/2;
+  const leftT = cx - topW/2,    rightT = cx + topW/2;
+
+  // track base
+  ctx.save();
+  ctx.fillStyle = "rgba(40,35,46,0.10)";
+  ctx.beginPath();
+  ctx.moveTo(leftT, topY);
+  ctx.lineTo(rightT, topY);
+  ctx.lineTo(rightB, bottomY);
+  ctx.lineTo(leftB, bottomY);
+  ctx.closePath();
+  ctx.fill();
+
+  // lane dividers
+  ctx.strokeStyle = "rgba(255,255,255,0.22)";
+  ctx.lineWidth = 4;
+  for(let i=1;i<=2;i++){
+    const k = i/3;
+    const xT = lerp(leftT, rightT, k);
+    const xB = lerp(leftB, rightB, k);
+    ctx.beginPath();
+    ctx.moveTo(xT, topY);
+    ctx.lineTo(xB, bottomY);
+    ctx.stroke();
+  }
+
+  // floor tiles (motion)
+  const tileCount = 18;
+  for(let i=0;i<tileCount;i++){
+    const z0 = (i/tileCount);
+    const z1 = ((i+1)/tileCount);
+    const y0 = yAtZ(z0);
+    const y1 = yAtZ(z1);
+
+    // oscillating pattern shift
+    const phase = (t*0.0006) % 1;
+    const alt = ((i + Math.floor(phase*tileCount)) % 2) === 0;
+
+    const w0 = lerp(bottomW, topW, z0);
+    const w1 = lerp(bottomW, topW, z1);
+    const x0L = cx - w0/2, x0R = cx + w0/2;
+    const x1L = cx - w1/2, x1R = cx + w1/2;
+
+    ctx.fillStyle = alt ? line.tileA : line.tileB;
+    ctx.beginPath();
+    ctx.moveTo(x1L, y1);
+    ctx.lineTo(x1R, y1);
+    ctx.lineTo(x0R, y0);
+    ctx.lineTo(x0L, y0);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // subtle vignette on track
+  const vg = ctx.createLinearGradient(0, topY, 0, bottomY);
+  vg.addColorStop(0,"rgba(0,0,0,0.00)");
+  vg.addColorStop(1,"rgba(0,0,0,0.12)");
+  ctx.fillStyle = vg;
+  ctx.beginPath();
+  ctx.moveTo(leftT, topY);
+  ctx.lineTo(rightT, topY);
+  ctx.lineTo(rightB, bottomY);
+  ctx.lineTo(leftB, bottomY);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawPosters(line){
+  // cute pastel ad blocks on walls
+  ctx.save();
+  ctx.globalAlpha = 0.92;
+  for(let i=0;i<3;i++){
+    const x = W*0.12 + i*W*0.28;
+    const y = H*0.22;
+    const w = W*0.20;
+    const h = H*0.12;
+    rr(x,y,w,h,14);
+    ctx.fillStyle = i%2===0 ? "rgba(255,210,225,0.85)" : "rgba(210,245,255,0.85)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(40,35,46,0.10)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = "rgba(40,35,46,0.55)";
+    ctx.font = `800 ${Math.floor(H*0.020)}px system-ui, sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(i===0?"easy coins":"stay calm", x+14, y+16);
+    ctx.font = `700 ${Math.floor(H*0.017)}px system-ui, sans-serif`;
+    ctx.fillText("see it. say it.", x+14, y+44);
+  }
+  ctx.restore();
+}
+
+function drawPipes(line, t){
+  // overhead pipes (hair line vibe)
+  ctx.save();
+  ctx.globalAlpha = 0.40;
+  ctx.strokeStyle = "rgba(80,110,160,0.55)";
+  ctx.lineWidth = 14;
+  ctx.lineCap = "round";
+  for(let i=0;i<4;i++){
+    const y = H*(0.18 + i*0.07) + Math.sin(t*0.001 + i)*4;
+    ctx.beginPath();
+    ctx.moveTo(W*0.10, y);
+    ctx.lineTo(W*0.90, y);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 0.25;
+  ctx.strokeStyle = "rgba(255,160,180,0.55)";
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.moveTo(W*0.18, H*0.30);
+  ctx.lineTo(W*0.82, H*0.34);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCracks(line, t){
+  // cracked walls + debris vibe (trump line)
+  ctx.save();
+  ctx.globalAlpha = 0.22;
+  ctx.strokeStyle = "rgba(60,40,55,0.50)";
+  ctx.lineWidth = 3;
+  for(let i=0;i<6;i++){
+    const sx = W*(0.10 + i*0.15);
+    const sy = H*(0.22 + (i%2)*0.10);
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx+W*0.06, sy+H*0.04);
+    ctx.lineTo(sx+W*0.03, sy+H*0.10);
+    ctx.stroke();
+  }
+  // broken panel chunk
+  ctx.globalAlpha = 0.30;
+  ctx.fillStyle = "rgba(80,70,90,0.20)";
+  rr(W*0.78, H*0.62, W*0.14, H*0.10, 18);
+  ctx.fill();
+  ctx.restore();
+}
+
+/* ============================================================
+   VISUALS: PLAYER + COINS + DRUG
+   ============================================================ */
+function drawGooblerSmall(x,y,scale, infected=true, spots=8){
+  // SMALL + clean (no giant overlays)
+  ctx.save();
+  ctx.translate(x,y);
+
+  const w = 34*scale;
+  const h = 46*scale;
+
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  ctx.beginPath();
+  ctx.ellipse(0, h*0.62, w*0.46, h*0.18, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // body
+  ctx.shadowColor = "rgba(40,35,46,0.14)";
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 4;
+
+  rr(-w/2, -h*0.60, w, h, 12*scale);
+  ctx.fillStyle = "rgba(225,220,236,0.96)";
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+
+  ctx.lineWidth = Math.max(2, 2.0*scale);
+  ctx.strokeStyle = "rgba(40,35,46,0.18)";
+  rr(-w/2, -h*0.60, w, h, 12*scale);
+  ctx.stroke();
+
+  // eyes
+  ctx.fillStyle = "rgba(20,18,24,0.84)";
+  rr(-w*0.22, -h*0.18, w*0.10, h*0.16, 6*scale); ctx.fill();
+  rr( w*0.12, -h*0.18, w*0.10, h*0.16, 6*scale); ctx.fill();
+
+  // mouth
+  ctx.strokeStyle = "rgba(20,18,24,0.80)";
+  ctx.lineWidth = Math.max(2, 2.0*scale);
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  if(infected){
+    ctx.moveTo(-w*0.12, h*0.02);
+    ctx.lineTo( w*0.12, h*0.02);
+  } else {
+    ctx.arc(0, h*0.08, w*0.14, 0, Math.PI);
+  }
+  ctx.stroke();
+
+  // blush
+  if(!infected){
+    ctx.fillStyle = "rgba(255,140,170,0.22)";
+    ctx.beginPath(); ctx.ellipse(-w*0.28, h*0.02, w*0.12, h*0.08, 0, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse( w*0.28, h*0.02, w*0.12, h*0.08, 0, 0, Math.PI*2); ctx.fill();
+  }
+
+  // infection spots
+  if(infected && spots>0){
+    for(let i=0;i<spots;i++){
+      const rx = lerp(-w*0.34, w*0.34, pseudo(i*17.3));
+      const ry = lerp(-h*0.30, h*0.30, pseudo(i*9.7+3.1));
+      const r  = lerp(2.5, 5.5, pseudo(i*5.1+8.2))*scale;
+      ctx.fillStyle = (i%2===0) ? "rgba(255,95,110,0.88)" : "rgba(255,140,170,0.62)";
+      ctx.beginPath(); ctx.arc(rx, ry, r, 0, Math.PI*2); ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawCoinRing(x,y,r,t,alpha=1){
+  // smooth "sonic-ish" coin ring
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  const g = ctx.createRadialGradient(x-r*0.25, y-r*0.25, r*0.2, x, y, r);
+  g.addColorStop(0.0, "rgba(255,255,255,0.95)");
+  g.addColorStop(0.18, "rgba(255,245,160,0.95)");
+  g.addColorStop(0.50, "rgba(255,196,48,0.95)");
+  g.addColorStop(1.00, "rgba(180,110,10,0.95)");
+
+  ctx.beginPath();
+  ctx.arc(x,y,r,0,Math.PI*2);
+  ctx.arc(x,y,r*0.62,0,Math.PI*2,true);
+  ctx.fillStyle = g;
+  ctx.fill("evenodd");
+
+  ctx.lineWidth = Math.max(2, r*0.10);
+  ctx.strokeStyle = "rgba(60,40,20,0.25)";
+  ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.stroke();
+
+  const sparkle = 0.6 + 0.4*Math.sin(t*0.008 + x*0.01);
+  ctx.globalAlpha *= 0.30*sparkle;
+  ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  ctx.lineWidth = Math.max(2, r*0.10);
+  ctx.beginPath(); ctx.arc(x,y,r*0.86,-0.5,0.4); ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawDrug(x,y,scale,t){
+  ctx.save();
+  ctx.shadowColor = "rgba(120,220,180,0.55)";
+  ctx.shadowBlur = 30;
+  ctx.shadowOffsetY = 0;
+
+  const w = 54*scale, h = 24*scale;
+  rr(x-w/2, y-h/2, w, h, 999);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.fill();
+
+  rr(x, y-h/2, w/2, h, 999);
+  ctx.fillStyle = "rgba(120,210,255,0.75)";
+  ctx.fill();
+
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(40,35,46,0.18)";
+  rr(x-w/2, y-h/2, w, h, 999);
+  ctx.stroke();
+
+  // sparkles
+  ctx.globalAlpha = 0.35 + 0.25*Math.sin(t*0.004);
+  ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(x-w*0.28, y-h*0.10); ctx.lineTo(x-w*0.18, y-h*0.34);
+  ctx.moveTo(x+w*0.22, y+h*0.16); ctx.lineTo(x+w*0.32, y-h*0.06);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawWorldObjects(t){
+  // draw far->near
+  const sorted = [...coins].sort((a,b)=>b.z-a.z);
+  for(const c of sorted){
+    const z = clamp(c.z, 0, 1);
+    const x = laneXAtZ(c.lane, z);
+    const y = yAtZ(z) - (c.yLift * H*0.30);
+    const s = scaleAtZ(z);
+
+    if(c.kind === "coin"){
+      const r = 26*s;
+      const a = clamp((1.0 - c.z)*1.2, 0, 1);
+      drawCoinRing(x, y, r, t, a);
+    } else {
+      // drug
+      const a = clamp((1.0 - c.z)*1.2, 0, 1);
+      drawDrug(x, y, 0.9*s, t);
+      // glow halo
+      ctx.save();
+      ctx.globalAlpha = 0.18*a;
+      ctx.fillStyle = "rgba(120,220,180,0.55)";
+      ctx.beginPath();
+      ctx.ellipse(x, y+28*s, 54*s, 14*s, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawPlayer(t){
+  const px = laneXAtZ(player.lane, 0);
+  const py = player.y;
+  drawGooblerSmall(px, py, player.size, true, player.infectedSpots);
+}
+
+/* ============================================================
+   UI: HEALTH BAR + COIN COUNTER + PROMPTS
+   ============================================================ */
+function healthColor(h){
+  // green -> yellow -> red
+  if(h > 0.55) return "rgba(90,220,140,0.95)";
+  if(h > 0.25) return "rgba(255,210,90,0.95)";
+  return "rgba(255,110,140,0.95)";
+}
+
+function drawHUD(){
+  const line = LINES[GAME.lineIndex];
+
+  // top panel
+  const boxW = W*0.42, boxH = H*0.11;
+  const x = 16, y = 16;
+
+  ctx.save();
+  ctx.shadowColor = "rgba(40,35,46,0.14)";
+  ctx.shadowBlur = 14;
+  ctx.shadowOffsetY = 5;
+
+  rr(x,y,boxW,boxH,18);
+  ctx.fillStyle = "rgba(255,255,255,0.88)";
+  ctx.fill();
+
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(40,35,46,0.10)";
+  rr(x,y,boxW,boxH,18);
+  ctx.stroke();
+
+  // titles
+  ctx.fillStyle = "rgba(24,22,28,0.86)";
+  ctx.font = `900 ${Math.floor(H*0.028)}px system-ui, sans-serif`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(line.name, x+16, y+10);
+
+  ctx.fillStyle = "rgba(24,22,28,0.55)";
+  ctx.font = `800 ${Math.floor(H*0.019)}px system-ui, sans-serif`;
+  ctx.fillText("see it. say it. survive it.", x+16, y+10 + H*0.033);
+
+  // health bar
+  const barX = x+16, barY = y + boxH*0.64;
+  const barW = boxW-32, barH = Math.max(14, H*0.020);
+
+  rr(barX, barY, barW, barH, 999);
+  ctx.fillStyle = "rgba(40,35,46,0.10)";
+  ctx.fill();
+
+  rr(barX, barY, barW*GAME.health, barH, 999);
+  ctx.fillStyle = healthColor(GAME.health);
+  ctx.fill();
+
+  ctx.fillStyle = "rgba(24,22,28,0.70)";
+  ctx.font = `850 ${Math.floor(H*0.020)}px system-ui, sans-serif`;
+  ctx.textBaseline = "middle";
+  ctx.fillText(`virus: ${Math.floor(GAME.health*100)}%`, barX, barY - barH*0.9);
+
+  // coins counter (right side)
+  const cx = x+boxW+16;
+  const cw = Math.min(W*0.25, 340);
+  rr(cx, y, cw, boxH, 18);
+  ctx.fillStyle = "rgba(255,255,255,0.82)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(40,35,46,0.10)";
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(24,22,28,0.82)";
+  ctx.font = `900 ${Math.floor(H*0.026)}px system-ui, sans-serif`;
+  ctx.fillText(`coins: ${GAME.coinsThisLine}/${GAME.coinsNeeded}`, cx+16, y+18);
+
+  ctx.fillStyle = "rgba(24,22,28,0.55)";
+  ctx.font = `800 ${Math.floor(H*0.019)}px system-ui, sans-serif`;
+  ctx.fillText(`total: ${GAME.coins}`, cx+16, y+18 + H*0.032);
+
+  ctx.restore();
+
+  // bottom controls
+  ctx.fillStyle = "rgba(255,255,255,0.70)";
+  ctx.font = `750 ${Math.floor(H*0.020)}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText("←/→ (A/D) move lanes • space to jump • r restart", W/2, H-14);
+
+  // line start prompt
+  if(scene===Scene.PLAY && !GAME.started){
+    drawCenterCard(`play to save!!`, `collect ${GAME.coinsNeeded} coins to reach the next line`);
+  }
+}
+
+function drawCenterCard(title, subtitle){
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.25)";
+  ctx.fillRect(0,0,W,H);
+
+  const w = W*0.62, h = H*0.22;
+  const x = (W-w)/2, y = H*0.42 - h/2;
+
+  rr(x,y,w,h,26);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(40,35,46,0.10)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(24,22,28,0.88)";
+  ctx.font = `1000 ${Math.floor(H*0.060)}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(title, W/2, y+h*0.42);
+
+  ctx.fillStyle = "rgba(24,22,28,0.65)";
+  ctx.font = `850 ${Math.floor(H*0.026)}px system-ui, sans-serif`;
+  ctx.fillText(subtitle, W/2, y+h*0.70);
+
+  ctx.restore();
+}
+
+function drawBubblePopup(){
+  // during Scene.TRANSITION
+  const t = GAME.popupT; // seconds
+  const a = (t < 0.2) ? (t/0.2) : (t > 1.1 ? clamp((1.4-t)/0.3,0,1) : 1);
+  ctx.save();
+  ctx.globalAlpha = 0.85*a;
+
+  const w = W*0.50, h = H*0.10;
+  const x = (W-w)/2, y = H*0.22;
+
+  rr(x,y,w,h,999);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(40,35,46,0.10)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(24,22,28,0.82)";
+  ctx.font = `950 ${Math.floor(H*0.032)}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(GAME.popupText, W/2, y+h/2);
+
+  ctx.restore();
+}
+
+/* ============================================================
+   INTRO DRAW: asteroid from space -> underground -> latch
+   ============================================================ */
+function drawIntro(dt, now){
+  INTRO.t += dt;
+
+  // phase timing (cinematic)
+  // 0: space 0-2.0s
+  // 1: atmosphere 2.0-3.2s
+  // 2: earth zoom 3.2-4.6s
+  // 3: underground 4.6-6.2s
+  // 4: symbiote latch + title 6.2s+
+  const t = INTRO.t;
+
+  if(t < 2.0) INTRO.phase = 0;
+  else if(t < 3.2) INTRO.phase = 1;
+  else if(t < 4.6) INTRO.phase = 2;
+  else if(t < 6.2) INTRO.phase = 3;
+  else INTRO.phase = 4;
+
+  // background by phase
+  if(INTRO.phase <= 1){
+    // space
+    ctx.fillStyle = "#070a12";
+    ctx.fillRect(0,0,W,H);
+
+    // stars
+    for(const s of INTRO.stars){
+      ctx.globalAlpha = s.a;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(s.x, s.y, s.s, s.s);
+    }
+    ctx.globalAlpha = 1;
+
+    // asteroid moving diagonally
+    drawAsteroid(INTRO.asteroid.x, INTRO.asteroid.y, 46, now);
+
+    INTRO.asteroid.x += INTRO.asteroid.vx * dt;
+    INTRO.asteroid.y += INTRO.asteroid.vy * dt;
+    INTRO.asteroid.rot += dt*1.6;
+
+    // atmosphere tint in phase 1
+    if(INTRO.phase === 1){
+      const a = clamp((t-2.0)/1.2, 0, 1);
+      const g = ctx.createLinearGradient(0,0,0,H);
+      g.addColorStop(0, `rgba(80,140,255,${0.10*a})`);
+      g.addColorStop(1, `rgba(255,120,120,${0.12*a})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0,0,W,H);
+    }
+
+  } else if(INTRO.phase === 2){
+    // Earth view (big curve)
+    ctx.fillStyle = "#0a1020";
+    ctx.fillRect(0,0,W,H);
+
+    // glow
+    const g = ctx.createRadialGradient(W*0.55,H*0.65, H*0.15, W*0.55,H*0.65, H*0.80);
+    g.addColorStop(0,"rgba(120,200,255,0.18)");
+    g.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // earth curve
+    ctx.fillStyle = "rgba(120,180,255,0.22)";
+    ctx.beginPath();
+    ctx.arc(W*0.55, H*1.15, H*0.80, Math.PI*1.05, Math.PI*1.95);
+    ctx.fill();
+
+    // asteroid now bigger, falling
+    const zoom = clamp((t-3.2)/1.4, 0, 1);
+    const ax = lerp(W*0.30, W*0.60, zoom);
+    const ay = lerp(H*0.05, H*0.55, zoom);
+    drawAsteroid(ax, ay, lerp(34, 70, zoom), now);
+
+  } else if(INTRO.phase === 3){
+    // underground drop into square line
+    const line = LINES[0];
+    drawEnvironment(line, now);
+
+    // impact crater spot
+    const cx = W*0.52;
+    const cy = trackBottomY() - H*0.10;
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = "rgba(60,40,55,0.40)";
+    rr(cx-W*0.10, cy-H*0.03, W*0.20, H*0.06, 22);
+    ctx.fill();
+    ctx.restore();
+
+    // asteroid slams down
+    const p = clamp((t-4.6)/1.2, 0, 1);
+    const ax = W*0.52;
+    const ay = lerp(H*0.22, cy, p);
+    drawAsteroid(ax, ay, lerp(38, 58, p), now);
+
+    // flash on impact
+    if(p > 0.92){
+      INTRO.flash = Math.min(0.35, INTRO.flash + dt*0.9);
+    }
+    INTRO.flash = Math.max(0, INTRO.flash - dt*0.7);
+    if(INTRO.flash > 0){
+      ctx.fillStyle = `rgba(255,255,255,${INTRO.flash})`;
+      ctx.fillRect(0,0,W,H);
+    }
+
+  } else {
+    // latch scene + title
+    const line = LINES[0];
+    drawEnvironment(line, now);
+
+    // show Casedy (uninfected initially)
+    const px = laneXAtZ(1, 0);
+    const py = trackBottomY();
+    const s = player.size;
+
+    // symbiote flying to player
+    const latchP = clamp((t-6.2)/1.4, 0, 1);
+    const sx = lerp(W*0.62, px, latchP);
+    const sy = lerp(H*0.46, py-38*s, latchP);
+
+    // draw goobler (uninfected before latchP ~0.55)
+    const infected = latchP > 0.55;
+    const spots = infected ? 10 : 0;
+    drawGooblerSmall(px, py, s, infected, spots);
+
+    // symbiote blob
+    drawSymbiote(sx, sy, 22*s, now, latchP);
+
+    // text
+    ctx.save();
+    rr(W*0.14, H*0.18, W*0.72, H*0.18, 26);
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(40,35,46,0.10)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = "rgba(24,22,28,0.88)";
+    ctx.font = `1000 ${Math.floor(H*0.060)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("see it. say it. survive it.", W/2, H*0.24);
+
+    ctx.fillStyle = "rgba(24,22,28,0.65)";
+    ctx.font = `850 ${Math.floor(H*0.026)}px system-ui, sans-serif`;
+    ctx.fillText("a symbiote latched onto casedy…", W/2, H*0.30);
+
+    ctx.fillStyle = "rgba(255,110,140,0.92)";
+    ctx.font = `1000 ${Math.floor(H*0.040)}px system-ui, sans-serif`;
+    ctx.fillText("play to save!!", W/2, H*0.36);
+
+    ctx.fillStyle = "rgba(24,22,28,0.55)";
+    ctx.font = `850 ${Math.floor(H*0.022)}px system-ui, sans-serif`;
+    ctx.fillText("press any control to start", W/2, H*0.40);
+
+    ctx.restore();
+  }
+}
+
+function drawAsteroid(x,y,r,t){
+  ctx.save();
+  ctx.shadowColor = "rgba(120,255,170,0.45)";
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 0;
+
+  ctx.fillStyle = "rgba(95,85,110,0.96)";
+  ctx.beginPath();
+  ctx.ellipse(x, y, r*1.15, r*0.92, 0.25, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.shadowColor = "transparent";
+  ctx.strokeStyle = "rgba(20,18,24,0.28)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x-r*0.7, y-r*0.1);
+  ctx.lineTo(x-r*0.2, y+r*0.2);
+  ctx.lineTo(x+r*0.5, y-r*0.2);
+  ctx.stroke();
+
+  // toxic ooze
+  ctx.fillStyle = "rgba(120,255,170,0.45)";
+  for(let i=0;i<6;i++){
+    const ox = x + Math.sin(i*2.1 + t*0.002)*r*0.35;
+    const oy = y + r*0.85 + i*6;
+    ctx.beginPath();
+    ctx.ellipse(ox, oy, r*0.22, r*0.16, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawSymbiote(x,y,r,t,p){
+  ctx.save();
+  ctx.shadowColor = "rgba(255,90,120,0.22)";
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = "rgba(45,25,45,0.88)";
+  ctx.beginPath();
+  ctx.ellipse(x, y, r*1.15, r, Math.sin(t*0.003)*0.2, 0, Math.PI*2);
+  ctx.fill();
+
+  // tendrils
+  ctx.strokeStyle = "rgba(45,25,45,0.70)";
+  ctx.lineWidth = Math.max(2, r*0.18);
+  ctx.lineCap = "round";
+  for(let i=0;i<3;i++){
+    const a = -0.7 + i*0.7;
+    ctx.beginPath();
+    ctx.moveTo(x-r*0.4, y+r*0.2);
+    ctx.quadraticCurveTo(x+r*(0.2+a), y+r*(0.6+i*0.08), x+r*(0.6+a), y+r*(0.9+i*0.08));
+    ctx.stroke();
+  }
+
+  // latch pulse
+  if(p>0.55){
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = "rgba(255,110,140,0.70)";
+    ctx.beginPath();
+    ctx.ellipse(x, y, r*2.0, r*1.2, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/* ============================================================
+   OUTRO / LOSE DRAW
+   ============================================================ */
+function drawOutro(dt, now){
+  const line = LINES[2];
+  drawEnvironment(line, now);
+  drawPlayer(now);
+
+  // big drug in front
+  const x = laneXAtZ(1, 0.15);
+  const y = yAtZ(0.15) - H*0.10;
+  drawDrug(x, y, 1.3, now);
+
+  rr(W*0.18, H*0.20, W*0.64, H*0.22, 26);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(40,35,46,0.10)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(24,22,28,0.88)";
+  ctx.font = `1100 ${Math.floor(H*0.070)}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("cured!", W/2, H*0.30);
+
+  ctx.fillStyle = "rgba(24,22,28,0.65)";
+  ctx.font = `900 ${Math.floor(H*0.026)}px system-ui, sans-serif`;
+  ctx.fillText("the drug removed the virus ✨", W/2, H*0.37);
+
+  ctx.fillStyle = "rgba(24,22,28,0.55)";
+  ctx.font = `850 ${Math.floor(H*0.022)}px system-ui, sans-serif`;
+  ctx.fillText("press r to play again", W/2, H*0.42);
+}
+
+function drawLose(){
+  const line = LINES[GAME.lineIndex];
+  drawEnvironment(line, performance.now());
+
+  rr(W*0.18, H*0.28, W*0.64, H*0.22, 26);
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(40,35,46,0.10)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(24,22,28,0.88)";
+  ctx.font = `1050 ${Math.floor(H*0.060)}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("virus won…", W/2, H*0.36);
+
+  ctx.fillStyle = "rgba(24,22,28,0.60)";
+  ctx.font = `900 ${Math.floor(H*0.024)}px system-ui, sans-serif`;
+  ctx.fillText("press r to try again", W/2, H*0.43);
+}
+
+/* ============================================================
+   MAIN LOOP
+   ============================================================ */
+resetAll();
+
+function frame(now){
+  const dt = clamp((now - GAME.last)/1000, 0, 0.033);
+  GAME.last = now;
+
+  // keep size responsive
+  updateSizes();
+
+  if(scene === Scene.INTRO){
+    drawIntro(dt, now);
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  if(scene === Scene.TRANSITION){
+    // draw play environment behind bubble
+    const line = LINES[GAME.lineIndex];
+    drawEnvironment(line, now);
+    drawWorldObjects(now);
+    drawPlayer(now);
+    drawHUD();
+    doTransition(dt);
+    drawBubblePopup();
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  if(scene === Scene.PLAY){
+    const line = LINES[GAME.lineIndex];
+    drawEnvironment(line, now);
+
+    if(GAME.started){
+      updatePlay(dt);
+    }
+    drawWorldObjects(now);
+    drawPlayer(now);
+    drawHUD();
+
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  if(scene === Scene.OUTRO){
+    updateOutro(dt);
+    drawOutro(dt, now);
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  if(scene === Scene.LOSE){
+    drawLose();
+    requestAnimationFrame(frame);
+    return;
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
